@@ -487,7 +487,7 @@ function escapeHtmlText(s) {
 
 function revisionReasonText(reason) {
   const labels = { edit: 'edit', publish: 'published', unpublish: 'unpublished', restore: 'restored' };
-  return labels[reason] || reason;
+  return labels[reason] || reason || 'edit';
 }
 
 function renderDiffLines(ops) {

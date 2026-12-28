@@ -156,6 +156,13 @@ test("unknown id returns 404 {error: 'not found'} on every route", async () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ title: "nope" }),
     }),
+    api(`/posts/${missing}`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: "{", // existence is checked before malformed bodies are parsed
+    }),
+    api(`/posts/${missing}`, { method: "DELETE" }),
+    api(`/posts/${missing}`, { method: "PATCH" }),
     post(`/posts/${missing}/publish`),
     api(`/posts/${missing}/stats`),
     api(`/posts/${missing}/revisions`),
@@ -1232,12 +1239,12 @@ test("a fresh module's very first request is a search and still uses FTS5", asyn
     await post("/posts", { title: "Seed FTS", content: "zqzqfirstsearch faraway zqzqsecondterm" })
   ).json();
 
-  // A query-string import yields a brand-new module instance: ftsAvailable is
-  // false and _db is null, exactly like a fresh server process. Regression for
-  // searchPosts() reading ftsAvailable before db() had ever run — under that
-  // bug the first request fell into likeSearchPosts, which cannot match the
-  // non-adjacent AND terms ("zqzqfirstsearch zqzqsecondterm" is not a
-  // contiguous substring), so this test fails without the db() call up front.
+  // Database state now lives in a shared module, so clear its connection and
+  // FTS capability before the fresh server module handles its first request.
+  // This reproduces the cold connection that the original local state did.
+  // Regression for searchPosts() reading ftsAvailable before db() had ever
+  // run: LIKE cannot match these non-adjacent AND terms.
+  closeDb();
   const fresh = await import(`./server.ts?fresh-first-search=${Date.now()}`);
   const srv = Bun.serve({ port: 0, fetch: fresh.handleRequest });
   const b = `http://localhost:${srv.port}`;
@@ -1250,7 +1257,7 @@ test("a fresh module's very first request is a search and still uses FTS5", asyn
     expect(typeof data[0].rank).toBe("number");
   } finally {
     srv.stop(true);
-    fresh.closeDb();
+    closeDb();
   }
 });
 
@@ -1281,7 +1288,7 @@ test("migrates a pre-revisions database in place: legacy revisions preserved, po
     const cols = (check.query("PRAGMA table_info(revisions)").all() as any[]).map((c) => c.name);
     expect(cols).toEqual(["id", "post_id", "title", "content", "word_count", "reason", "created_at"]);
     const prCols = (check.query("PRAGMA table_info(post_revisions)").all() as any[]).map((c) => c.name);
-    expect(prCols).toEqual(["id", "post_id", "title", "content", "created_at", "word_count"]);
+    expect(prCols).toEqual(["id", "post_id", "title", "content", "created_at", "word_count", "reason"]);
     check.close();
   } finally {
     closeDb();
@@ -1302,7 +1309,7 @@ test("PUT snapshots the pre-edit row, and only when title or content actually ch
   expect(rows[0].content).toBe("one"); // pre-edit snapshot
   expect(rows[0].word_count).toBe(1);
   expect(rows[0].post_id).toBe(created.id);
-  expect(rows[0]).not.toHaveProperty("reason");
+  expect(rows[0].reason).toBe("edit");
 
   // a PUT that changes nothing adds no revision
   await put(`/posts/${created.id}`, { content: "two" });
@@ -1325,15 +1332,18 @@ test("every title/content edit appends its own revision — nothing is coalesced
   expect(rows.every((r) => r.post_id === created.id)).toBe(true);
 });
 
-test("publish toggle does not create a revision", async () => {
+test("publish toggle records publish and unpublish revisions with reasons", async () => {
   const created = await (await post("/posts", { title: "P", content: "body" })).json();
   await put(`/posts/${created.id}`, { content: "edited" });
   await post(`/posts/${created.id}/publish`);
   await post(`/posts/${created.id}/publish`);
 
   const rows = postRevisionsOf(created.id);
-  expect(rows.length).toBe(1); // only the PUT's pre-edit snapshot
+  expect(rows.length).toBe(3);
+  expect(rows.map((row) => row.reason)).toEqual(["edit", "publish", "unpublish"]);
   expect(rows[0].content).toBe("body");
+  expect(rows[1].content).toBe("edited");
+  expect(rows[2].content).toBe("edited");
 });
 
 test("revisions are never pruned; deleting a post deletes its revisions", async () => {
@@ -1357,7 +1367,7 @@ test("revisions are never pruned; deleting a post deletes its revisions", async 
   expect(rows.length).toBe(0); // cascade
 });
 
-test("GET /api/posts/:id/revisions returns newest-first {id, created_at, title, word_count, summary}", async () => {
+test("GET /api/posts/:id/revisions returns newest-first summarized revisions with reasons", async () => {
   const created = await (await post("/posts", { title: "L", content: "one" })).json();
   await put(`/posts/${created.id}`, { content: "two" });
   await put(`/posts/${created.id}`, { content: "three" });
@@ -1366,7 +1376,8 @@ test("GET /api/posts/:id/revisions returns newest-first {id, created_at, title, 
   expect(res.status).toBe(200);
   const list = await res.json();
   expect(list.length).toBe(2);
-  expect(Object.keys(list[0]).sort()).toEqual(["created_at", "id", "summary", "title", "word_count"]);
+  expect(Object.keys(list[0]).sort()).toEqual(["created_at", "id", "reason", "summary", "title", "word_count"]);
+  expect(list[0].reason).toBe("edit");
   expect(list[0].id).toBeGreaterThan(list[1].id); // newest first
   expect(list[0].title).toBe("L");
   expect(list[0].word_count).toBe(1); // pre-edit content "two" → one word
@@ -1406,7 +1417,7 @@ test("GET /api/posts/:id/revisions/:rev returns the full snapshot, 404 for other
   expect(rev.content).toBe("alpha one");
   expect(rev.word_count).toBe(2);
   expect(typeof rev.created_at).toBe("string");
-  expect(rev).not.toHaveProperty("reason");
+  expect(rev.reason).toBe("edit");
 
   const cross = await api(`/posts/${b.id}/revisions/${revId}`);
   expect(cross.status).toBe(404);
@@ -1492,8 +1503,10 @@ test("revert restores content AND creates a new revision of the pre-revert state
   const after = await (await api(`/posts/${created.id}/revisions`)).json();
   expect(after.length).toBe(3);
   expect(after[0].title).toBe("R");
+  expect(after[0].reason).toBe("restore");
   const revertSnap = await (await api(`/posts/${created.id}/revisions/${after[0].id}`)).json();
   expect(revertSnap.content).toBe("three");
+  expect(revertSnap.reason).toBe("restore");
 
   // so a revert is itself undoable
   const undo = await (await post(`/posts/${created.id}/revisions/${after[0].id}/revert`)).json();
@@ -1600,6 +1613,7 @@ test("history diff rendering escapes HTML and marks added/removed lines (pure se
   expect(revisionReasonText("unpublish")).toBe("unpublished");
   expect(revisionReasonText("restore")).toBe("restored");
   expect(revisionReasonText("weird")).toBe("weird");
+  expect(revisionReasonText(undefined)).toBe("edit");
 
   const html = renderDiffLines([
     { op: "+", text: "<script>alert(1)</script>" },
