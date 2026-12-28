@@ -3,6 +3,7 @@
 
 import { Database } from "bun:sqlite";
 import { renderMarkdown, readingMinutes } from "./markdown.ts";
+import { renderReaderPage } from "./reader.ts";
 
 const APP_DIR = import.meta.dir;
 const PUBLIC_DIR = `${APP_DIR}/public`;
@@ -368,7 +369,12 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 async function serveStatic(pathname: string): Promise<Response> {
-  const rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).slice(1);
+  let rel: string;
+  try {
+    rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).slice(1);
+  } catch {
+    return new Response("bad request", { status: 400 });
+  }
   if (rel.includes("..")) return new Response("forbidden", { status: 403 });
 
   const file = Bun.file(`${PUBLIC_DIR}/${rel}`);
@@ -731,6 +737,18 @@ async function handleApi(req: Request, pathname: string): Promise<Response> {
 
 // ─── entry ─────────────────────────────────────────────────────────────────
 export async function handleRequest(req: Request): Promise<Response> {
+  try {
+    return await routeRequest(req);
+  } catch (err) {
+    console.error("request failed", err);
+    return new Response("internal server error", {
+      status: 500,
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+  }
+}
+
+async function routeRequest(req: Request): Promise<Response> {
   const { pathname } = new URL(req.url);
 
   if (pathname === "/ping" && req.method === "GET") {
@@ -746,10 +764,63 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
   }
 
+  // Public reader page: only published posts are visible. Scheduled posts that
+  // are due are swept first, so a link never 404s once its publish time passes.
+  if (pathname === "/p" || pathname.startsWith("/p/")) {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("method not allowed", {
+        status: 405,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    const readerSegments = pathname.split("/").filter(Boolean);
+    if (readerSegments.length !== 2) {
+      return new Response("not found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    const readerId = Number(readerSegments[1]);
+    if (!Number.isInteger(readerId)) {
+      return new Response("not found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    sweepScheduled();
+    const readerPost = getPost(readerId);
+    if (!readerPost || readerPost.status !== "published") {
+      return new Response("not found", {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    const readerHtml = renderReaderPage(
+      readerPost,
+      postTags(readerPost.title, (readerPost as { tags?: string | null }).tags),
+    );
+    return new Response(readerHtml, {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+      },
+    });
+  }
+
   return serveStatic(pathname);
 }
 
 if (import.meta.main) {
-  const server = Bun.serve({ port: PORT, fetch: handleRequest });
+  const server = Bun.serve({
+    port: PORT,
+    fetch: handleRequest,
+    error(err) {
+      console.error("server error", err);
+      return new Response("internal server error", {
+        status: 500,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    },
+  });
   console.log(`inkwell listening on http://localhost:${server.port}`);
 }
