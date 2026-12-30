@@ -26,6 +26,11 @@ bun test            # end-to-end API suite against a temp db
 | PUT | `/api/posts/:id` | Update `{title?, content?, target_word_count?}` |
 | POST | `/api/posts/:id/publish` | Toggle draft ⇄ published |
 | DELETE | `/api/posts/:id` | Delete → `{ok: true}` |
+| GET | `/feed.xml` | RSS 2.0 feed of published posts, newest updated first (`?limit=` 1–200, default 50) |
+
+## Feed
+
+`GET /feed.xml` serves an RSS 2.0 feed of **published** posts only, newest updated first, at most 50 items by default (`?limit=` accepts 1–200; junk values fall back to the default). Each item links to its reader page (`/p/:id`) and carries `<guid isPermaLink="false">inkwell:post:<id></guid>`, an RFC-822 `<pubDate>`, and a `<description>` holding the same safely-rendered HTML the preview shows — titles and content are XML-escaped, and characters XML 1.0 forbids outright are stripped, so a feed is never broken by what you typed. Due scheduled posts are swept in at request time, exactly like `GET /api/posts`. The page advertises the feed with `<link rel="alternate" type="application/rss+xml" href="/feed.xml">`.
 
 ## Public Reader Page
 

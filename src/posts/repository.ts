@@ -9,6 +9,14 @@ export function listPosts(): Post[] {
   return db().query("SELECT * FROM posts ORDER BY updated_at DESC, id DESC").all() as Post[];
 }
 
+export function listPublishedPosts(limit: number): Post[] {
+  return db()
+    .query(
+      "SELECT * FROM posts WHERE status = 'published' ORDER BY updated_at DESC, id DESC LIMIT ?",
+    )
+    .all(limit) as Post[];
+}
+
 export function insertPost(
   title: string,
   content: string,
