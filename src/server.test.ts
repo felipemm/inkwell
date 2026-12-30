@@ -5,6 +5,8 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { buildFeed, stripInvalidXmlChars, xmlEscape } from "./feed.ts";
+
 const DB_PATH = join(tmpdir(), `inkwell-test-${Date.now()}-${process.pid}.db`);
 process.env.INKWELL_DB = DB_PATH; // read lazily on first query, so this lands in time
 
@@ -1979,4 +1981,224 @@ test("malformed URL paths return 400 without taking the server down", async () =
   const res = await fetch(`${base}/%`);
   expect(res.status).toBe(400);
   expect((await fetch(`${base}/ping`)).status).toBe(200);
+});
+
+// ─── Feed (GET /feed.xml) ──────────────────────────────────────────────────
+
+/** The suite shares one temp db, so feed assertions are scoped to the ids a
+ *  test created — never to total item counts. */
+const feed = () => fetch(`${base}/feed.xml`);
+const guid = (id: number) => `inkwell:post:${id}`;
+const itemCount = (xml: string) => (xml.match(/<item>/g) ?? []).length;
+
+test("GET /feed.xml returns RSS for published posts only", async () => {
+  const published = await (await post("/posts", { title: "Feed Published Probe", content: "hello feed" })).json();
+  await post(`/posts/${published.id}/publish`);
+  const draft = await (await post("/posts", { title: "Feed Draft Probe", content: "nope" })).json();
+  const scheduled = await (await post("/posts", { title: "Feed Scheduled Probe", content: "later" })).json();
+  await post(`/posts/${scheduled.id}/schedule`, { publish_at: "2999-01-01T00:00:00.000Z" });
+
+  const res = await feed();
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toContain("application/rss+xml");
+
+  const xml = await res.text();
+  expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+  expect(xml).toContain('<rss version="2.0">');
+  expect(xml).toContain("<channel>");
+  expect(xml).toContain("<title>inkwell</title>");
+  expect(xml).toContain(`${base}/</link>`); // channel link is the request origin
+  expect(xml.trimEnd().endsWith("</rss>")).toBe(true);
+
+  expect(xml).toContain(guid(published.id));
+  expect(xml).not.toContain(guid(draft.id));
+  expect(xml).not.toContain(guid(scheduled.id));
+
+  // non-GET is 405 rather than falling through to the static handler
+  const bad = await fetch(`${base}/feed.xml`, { method: "PUT" });
+  expect(bad.status).toBe(405);
+});
+
+test("feed.xml escapes hostile titles and content", async () => {
+  const created = await (
+    await post("/posts", {
+      title: "Fish & <Chips>",
+      content: 'Hello <script>alert(1)</script>\u0007 & "quoted" x ]]> y',
+    })
+  ).json();
+  await post(`/posts/${created.id}/publish`);
+
+  const xml = await (await feed()).text();
+  expect(xml).toContain(guid(created.id));
+
+  // no live markup and no XML-illegal control characters leak into the feed
+  expect(xml.toLowerCase()).not.toContain("<script");
+  expect(xml).not.toContain("\u0007");
+  expect(xml).not.toContain("]]>"); // no CDATA to break
+
+  // titles are plain text nodes → single-escaped
+  expect(xml).toContain("Fish &amp; &lt;Chips&gt;");
+
+  // the description's HTML is xml-escaped (correct for RSS 2.0): a reader
+  // decodes the XML back to inert &lt;script&gt; text, never a live tag
+  expect(xml).toContain("&lt;p&gt;");
+  expect(xml).toContain("&amp;lt;script&amp;gt;");
+  expect(xml).toContain("&amp;amp;");
+});
+
+test("feed.xml orders newest-updated first and clamps ?limit=", async () => {
+  const a = await (await post("/posts", { title: "FeedOrderA", content: "a" })).json();
+  await post(`/posts/${a.id}/publish`);
+  await Bun.sleep(5);
+  const b = await (await post("/posts", { title: "FeedOrderB", content: "b" })).json();
+  await post(`/posts/${b.id}/publish`);
+  await Bun.sleep(5);
+  const c = await (await post("/posts", { title: "FeedOrderC", content: "c" })).json();
+  await post(`/posts/${c.id}/publish`);
+  await Bun.sleep(5);
+  await put(`/posts/${a.id}`, { content: "a edited" }); // a becomes the most recently updated
+
+  const xml = await (await feed()).text();
+  expect(xml.indexOf(guid(a.id))).toBeGreaterThan(-1);
+  expect(xml.indexOf(guid(a.id))).toBeLessThan(xml.indexOf(guid(c.id)));
+  expect(xml.indexOf(guid(c.id))).toBeLessThan(xml.indexOf(guid(b.id)));
+
+  // ?limit=1 → exactly one item
+  const one = await (await fetch(`${base}/feed.xml?limit=1`)).text();
+  expect(itemCount(one)).toBe(1);
+
+  // junk limit → 200 with the default, never a 500
+  const junkRes = await fetch(`${base}/feed.xml?limit=abc`);
+  expect(junkRes.status).toBe(200);
+  const junkXml = await junkRes.text();
+  expect(itemCount(junkXml)).toBeGreaterThan(1);
+  expect(itemCount(junkXml)).toBeLessThanOrEqual(50);
+
+  // an absurd limit is clamped to the cap
+  const capped = await (await fetch(`${base}/feed.xml?limit=9999`)).text();
+  expect(itemCount(capped)).toBeLessThanOrEqual(200);
+  expect(itemCount(capped)).toBe(itemCount(await (await fetch(`${base}/feed.xml?limit=0`)).text())); // <1 → default
+});
+
+test("feed.xml sweeps due scheduled posts, like the list routes", async () => {
+  const due = await (await post("/posts", { title: "FeedDue", content: "due body" })).json();
+  await post(`/posts/${due.id}/schedule`, { publish_at: new Date(Date.now() - 60_000).toISOString() });
+
+  const xml = await (await feed()).text(); // no explicit /api/scheduled/run call
+  expect(xml).toContain(guid(due.id));
+
+  const after = await (await api(`/posts/${due.id}`)).json();
+  expect(after.status).toBe("published");
+  expect(xml).toContain("<pubDate>");
+});
+
+test("feed.xml never emits characters XML 1.0 forbids, and keeps emoji whole", async () => {
+  // U+FFFE / U+FFFF survive the JSON + sqlite round trip, so they really can
+  // reach the feed (lone surrogates cannot — the sqlite binding stores U+FFFD).
+  const created = await (
+    await post("/posts", {
+      title: "NonChars \uFFFE\uFFFF here",
+      content: "before \uFFFE middle \uFFFF after 🎉 done",
+    })
+  ).json();
+  await post(`/posts/${created.id}/publish`);
+
+  const xml = await (await feed()).text();
+  expect(xml).toContain(guid(created.id));
+
+  // the characters are gone from the source…
+  expect(xml).not.toContain("\uFFFE");
+  expect(xml).not.toContain("\uFFFF");
+
+  // …the surrounding text is intact…
+  expect(xml).toContain("NonChars  here");
+  expect(xml).toContain("before  middle  after");
+
+  // …and the astral character survived as a real, whole code point
+  expect(xml).toContain("🎉");
+  expect(xml.codePointAt(xml.indexOf("🎉"))).toBe(0x1f389);
+
+  // the real invariant: EVERY code point in the response is in the XML 1.0
+  // Char production, so no reader can ever reject this document
+  for (const ch of xml) {
+    const cp = ch.codePointAt(0)!;
+    const allowed =
+      cp === 0x9 ||
+      cp === 0xa ||
+      cp === 0xd ||
+      (cp >= 0x20 && cp <= 0xd7ff) ||
+      (cp >= 0xe000 && cp <= 0xfffd) ||
+      (cp >= 0x10000 && cp <= 0x10ffff);
+    if (!allowed) throw new Error(`feed.xml contains illegal code point U+${cp.toString(16)}`);
+  }
+});
+
+test("index.html advertises the feed", async () => {
+  const res = await fetch(`${base}/index.html`);
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  expect(html).toContain('rel="alternate"');
+  expect(html).toContain('type="application/rss+xml"');
+  expect(html).toContain('href="/feed.xml"');
+});
+
+test("feed helpers: xmlEscape, stripInvalidXmlChars, buildFeed (pure section)", async () => {
+  expect(xmlEscape("a & b < c > d \" e ' f")).toBe("a &amp; b &lt; c &gt; d &quot; e &apos; f");
+  expect(xmlEscape("plain")).toBe("plain");
+
+  // XML 1.0 cannot represent these at all — they must vanish, not be escaped
+  expect(stripInvalidXmlChars("a\u0000b\u0007c\u000Bd\u001Fe")).toBe("abcde");
+  expect(stripInvalidXmlChars("keeps\n\tnewlines")).toBe("keeps\n\tnewlines");
+
+  // …and the rest of the forbidden set: not just C0 controls, but the
+  // non-characters and the surrogates the XML 1.0 Char production excludes
+  expect(stripInvalidXmlChars("a\uFFFEb\uFFFFc")).toBe("abc");
+  expect(stripInvalidXmlChars("lone high \uD800 here")).toBe("lone high  here");
+  expect(stripInvalidXmlChars("lone low \uDFFF here")).toBe("lone low  here");
+  expect(stripInvalidXmlChars("\uD800")).toBe("");
+
+  // …while valid chars at the edges of the allowed ranges survive untouched:
+  // tab/LF/CR, 0x20, the D7FF boundary, 0xE000..0xFFFD (incl. the 0xFFFD that
+  // the sqlite binding substitutes for lone surrogates), and astral chars
+  expect(stripInvalidXmlChars("\u0009\u000A\u000D\u0020\uD7FF\uE000\uFFFD")).toBe(
+    "\u0009\u000A\u000D\u0020\uD7FF\uE000\uFFFD",
+  );
+
+  // a valid surrogate pair is one code point, so it is kept whole — not
+  // mistaken for two lone surrogates and stripped
+  const emoji = stripInvalidXmlChars("hi 🎉 there");
+  expect(emoji).toBe("hi 🎉 there");
+  expect(emoji.codePointAt(3)).toBe(0x1f389);
+  expect(emoji.length).toBe("hi 🎉 there".length); // both UTF-16 units intact
+  expect(stripInvalidXmlChars("🎉\uFFFE🎉")).toBe("🎉🎉");
+
+  // empty title falls back to Untitled, and content is rendered then escaped
+  const xml = buildFeed({
+    origin: "http://localhost:4501",
+    posts: [
+      { id: 7, title: "", content: "**bold**", updated_at: "2026-08-18T13:05:00.000Z", publish_at: null },
+    ],
+  });
+  expect(xml).toContain("<title>Untitled</title>");
+  expect(xml).toContain('<guid isPermaLink="false">inkwell:post:7</guid>');
+  expect(xml).toContain("<link>http://localhost:4501/p/7</link>");
+  expect(xml).toContain("&lt;strong&gt;bold&lt;/strong&gt;"); // HTML is xml-escaped
+  expect(xml).toContain("<pubDate>Tue, 18 Aug 2026 13:05:00 GMT</pubDate>");
+  expect(xml).toMatch(/<pubDate>[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT<\/pubDate>/);
+
+  // empty channel: valid document, no items, no clock read (deterministic)
+  const empty = buildFeed({ origin: "http://localhost:4501", posts: [] });
+  expect(empty).toContain("<channel>");
+  expect(empty).not.toContain("<item>");
+  expect(empty).not.toContain("<lastBuildDate>");
+  expect(empty).not.toContain("<pubDate>");
+  expect(empty.trimEnd().endsWith("</rss>")).toBe(true);
+
+  // an unparseable timestamp is omitted rather than emitted as "Invalid Date"
+  const noDate = buildFeed({
+    origin: "http://localhost:4501",
+    posts: [{ id: 8, title: "x", content: "y", updated_at: "not-a-date", publish_at: null }],
+  });
+  expect(noDate).not.toContain("Invalid Date");
+  expect(noDate).not.toContain("<pubDate>");
 });

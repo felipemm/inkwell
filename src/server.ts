@@ -2,6 +2,7 @@
 // database/, posts/, and http/ so this file only wires transport to modules.
 
 import { handleApi } from "./http/api.ts";
+import { handleFeed } from "./http/feed.ts";
 import { handleReader } from "./http/reader.ts";
 import { json, textResponse } from "./http/responses.ts";
 import { serveStatic } from "./http/static.ts";
@@ -37,6 +38,10 @@ async function routeRequest(req: Request): Promise<Response> {
       }
       return json({ error: String(error) }, 500);
     }
+  }
+
+  if (pathname === "/feed.xml") {
+    return handleFeed(req);
   }
 
   if (pathname === "/p" || pathname.startsWith("/p/")) {
