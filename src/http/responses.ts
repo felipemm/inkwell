@@ -4,6 +4,12 @@ export const json = (body: unknown, status = 200): Response =>
     headers: { "content-type": "application/json" },
   });
 
+export const textResponse = (body: string, status: number): Response =>
+  new Response(body, {
+    status,
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+
 export const notFound = (): Response => json({ error: "not found" }, 404);
 
 export const methodNotAllowed = (): Response =>

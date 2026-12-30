@@ -6,6 +6,7 @@ const ui = {
   panes: el('panes'),
   modeButtons: Array.from(document.querySelectorAll('.mode-btn')),
   publishBtn: el('publish'),
+  copyLinkBtn: el('copy-link'),
   deleteBtn: el('delete'), newBtn: el('new-post'),
   totalPosts: el('total-posts'),
   shortcutsToggle: el('shortcuts-toggle'),
@@ -45,6 +46,7 @@ let posts = [];        // sidebar summaries, newest first
 let current = null;    // full post being edited
 let saveTimer = null;
 let pendingSave = null;
+let copyLinkTimer = null;
 let focusMode = false;
 
 async function api(method, path, body) {
@@ -243,11 +245,24 @@ function renderList() {
 
 function renderEditor() {
   ui.editor.hidden = !current;
-  if (!current) return;
+  if (!current) {
+    if (ui.copyLinkBtn) {
+      ui.copyLinkBtn.disabled = true;
+      ui.copyLinkBtn.textContent = 'copy link';
+      ui.copyLinkBtn.title = 'Publish to get a shareable link';
+    }
+    return;
+  }
   ui.title.value = current.title || '';
   ui.content.value = current.content || '';
   ui.publishBtn.textContent = current.status === 'published' ? 'unpublish' : 'publish';
   ui.publishBtn.classList.toggle('is-published', current.status === 'published');
+  if (ui.copyLinkBtn) {
+    const published = current.status === 'published';
+    ui.copyLinkBtn.disabled = !published;
+    ui.copyLinkBtn.textContent = 'copy link';
+    ui.copyLinkBtn.title = published ? 'Copy public reader link' : 'Publish to get a shareable link';
+  }
   ui.scheduleBtn.textContent = scheduleButtonLabel(current.status);
   ui.scheduleBtn.classList.toggle('is-scheduled', current.status === 'scheduled');
   ui.scheduleAt.value = current.status === 'scheduled' && current.publish_at
@@ -655,6 +670,36 @@ ui.publishBtn.addEventListener('click', async () => {
   current = await api('POST', `/api/posts/${current.id}/publish`);
   mergeSummary(current);
   renderEditor();
+});
+
+ui.copyLinkBtn?.addEventListener('click', async () => {
+  if (!current || current.status !== 'published') return;
+  const url = `${location.origin}/p/${current.id}`;
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch {
+    const textarea = document.createElement('textarea');
+    textarea.value = url;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch {
+      copied = false;
+    }
+    textarea.remove();
+    if (!copied) window.prompt('Copy link', url);
+  }
+  if (!ui.copyLinkBtn) return;
+  ui.copyLinkBtn.textContent = 'copied!';
+  clearTimeout(copyLinkTimer);
+  copyLinkTimer = setTimeout(() => {
+    if (ui.copyLinkBtn && !ui.copyLinkBtn.disabled) ui.copyLinkBtn.textContent = 'copy link';
+  }, 1600);
 });
 
 ui.scheduleBtn.addEventListener('click', async () => {

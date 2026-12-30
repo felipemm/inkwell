@@ -2,7 +2,8 @@
 // database/, posts/, and http/ so this file only wires transport to modules.
 
 import { handleApi } from "./http/api.ts";
-import { json } from "./http/responses.ts";
+import { handleReader } from "./http/reader.ts";
+import { json, textResponse } from "./http/responses.ts";
 import { serveStatic } from "./http/static.ts";
 
 export { closeDb } from "./database.ts";
@@ -12,6 +13,15 @@ export { buildFtsQuery, likeSearchPosts, searchPosts } from "./posts/search.ts";
 const PORT = Number(process.env.PORT ?? 4501);
 
 export async function handleRequest(req: Request): Promise<Response> {
+  try {
+    return await routeRequest(req);
+  } catch (error) {
+    console.error("request failed", error);
+    return textResponse("internal server error", 500);
+  }
+}
+
+async function routeRequest(req: Request): Promise<Response> {
   const { pathname } = new URL(req.url);
 
   if (pathname === "/ping" && req.method === "GET") {
@@ -29,10 +39,21 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
   }
 
+  if (pathname === "/p" || pathname.startsWith("/p/")) {
+    return handleReader(req, pathname);
+  }
+
   return serveStatic(pathname);
 }
 
 if (import.meta.main) {
-  const server = Bun.serve({ port: PORT, fetch: handleRequest });
+  const server = Bun.serve({
+    port: PORT,
+    fetch: handleRequest,
+    error(error) {
+      console.error("server error", error);
+      return textResponse("internal server error", 500);
+    },
+  });
   console.log(`inkwell listening on http://localhost:${server.port}`);
 }

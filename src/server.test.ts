@@ -1614,6 +1614,8 @@ test("history diff rendering escapes HTML and marks added/removed lines (pure se
   expect(revisionReasonText("restore")).toBe("restored");
   expect(revisionReasonText("weird")).toBe("weird");
   expect(revisionReasonText(undefined)).toBe("edit");
+  expect(revisionReasonText(null)).toBe("edit");
+  expect(revisionReasonText("")).toBe("edit");
 
   const html = renderDiffLines([
     { op: "+", text: "<script>alert(1)</script>" },
@@ -1887,4 +1889,94 @@ test("style.css styles the scheduled dot and the schedule control", async () => 
   expect(css).toContain(".dot.scheduled");
   expect(css).toContain(".schedule-input");
   expect(css).toContain("--schedule:");
+});
+
+// ─── Public reader page ────────────────────────────────────────────────────
+
+test("public reader page is only available for published posts", async () => {
+  const created = await (await post("/posts", { title: "Reader Draft", content: "Draft body" })).json();
+
+  let res = await fetch(`${base}/p/${created.id}`);
+  expect(res.status).toBe(404);
+
+  await post(`/posts/${created.id}/publish`);
+  res = await fetch(`${base}/p/${created.id}`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toContain("text/html");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  const html = await res.text();
+  expect(html).toContain("Reader Draft");
+  expect(html).toContain("<p>Draft body</p>");
+  expect(html).toContain("min read");
+  expect(html).not.toContain('id="editor"');
+
+  // unpublishing immediately closes the public link
+  await post(`/posts/${created.id}/publish`);
+  expect((await fetch(`${base}/p/${created.id}`)).status).toBe(404);
+});
+
+test("reader page sweeps due schedules and hides future schedules", async () => {
+  const due = await (await post("/posts", { title: "Reader Due", content: "hello" })).json();
+  await post(`/posts/${due.id}/schedule`, { publish_at: new Date(Date.now() - 60_000).toISOString() });
+  expect((await fetch(`${base}/p/${due.id}`)).status).toBe(200);
+
+  const future = await (await post("/posts", { title: "Reader Future", content: "later" })).json();
+  await post(`/posts/${future.id}/schedule`, { publish_at: "2999-01-01T00:00:00.000Z" });
+  expect((await fetch(`${base}/p/${future.id}`)).status).toBe(404);
+});
+
+test("reader page escapes user content and renders tags", async () => {
+  const created = await (
+    await post("/posts", {
+      title: '<script>alert("title")</script> #tag',
+      content: '<script>alert(1)</script>\n\n[x](javascript:alert(1))',
+    })
+  ).json();
+  await post(`/posts/${created.id}/publish`);
+  const html = await (await fetch(`${base}/p/${created.id}`)).text();
+
+  expect(html).toContain("&lt;script&gt;alert(&quot;title&quot;)&lt;/script&gt;");
+  expect(html).not.toContain('<script>alert("title")</script>');
+  expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+  expect(html).not.toContain("javascript:alert");
+  expect(html).toContain('aria-label="Tags"');
+  expect(html).toContain(">tag</li>");
+});
+
+test("reader page 404s for missing/invalid ids and serves reader.css", async () => {
+  expect((await fetch(`${base}/p/999999`)).status).toBe(404);
+  expect((await fetch(`${base}/p/not-a-number`)).status).toBe(404);
+  expect((await fetch(`${base}/p/1/extra`)).status).toBe(404);
+
+  const css = await fetch(`${base}/reader.css`);
+  expect(css.status).toBe(200);
+  expect(await css.text()).toContain(".reader-body");
+});
+
+test("index.html and app.js wire the copy-link control", async () => {
+  const html = await (await fetch(`${base}/index.html`)).text();
+  expect(html).toContain('id="copy-link"');
+  const js = await (await fetch(`${base}/app.js`)).text();
+  expect(js).toContain("copyLinkBtn");
+  expect(js).toContain("/p/${current.id}");
+});
+
+test("scheduling a past timestamp keeps the server alive and publishes on read", async () => {
+  const created = await (await post("/posts", { title: "Past Schedule", content: "hello world" })).json();
+  const scheduled = await post(`/posts/${created.id}/schedule`, {
+    publish_at: "2021-05-05T05:05:00.000Z",
+  });
+  expect(scheduled.status).toBe(200);
+  expect((await scheduled.json()).publish_at).toBe("2021-05-05T05:05:00.000Z");
+  expect((await fetch(`${base}/ping`)).status).toBe(200);
+
+  const list = await (await api("/posts")).json();
+  expect(list.find((p: { id: number }) => p.id === created.id).status).toBe("published");
+  expect((await fetch(`${base}/ping`)).status).toBe(200);
+});
+
+test("malformed URL paths return 400 without taking the server down", async () => {
+  const res = await fetch(`${base}/%`);
+  expect(res.status).toBe(400);
+  expect((await fetch(`${base}/ping`)).status).toBe(200);
 });

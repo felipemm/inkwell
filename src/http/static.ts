@@ -18,8 +18,12 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 export async function serveStatic(pathname: string): Promise<Response> {
-  const rel =
-    pathname === "/" ? "index.html" : decodeURIComponent(pathname).slice(1);
+  let rel: string;
+  try {
+    rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).slice(1);
+  } catch {
+    return new Response("bad request", { status: 400 });
+  }
   if (rel.includes("..")) return new Response("forbidden", { status: 403 });
 
   const file = Bun.file(`${PUBLIC_DIR}/${rel}`);
