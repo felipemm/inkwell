@@ -502,9 +502,7 @@ function escapeHtmlText(s) {
 
 function revisionReasonText(reason) {
   const labels = { edit: 'edit', publish: 'published', unpublish: 'unpublished', restore: 'restored' };
-  // post_revisions intentionally stores no reason column: snapshots come from
-  // edits/restores, so a missing value is an edit, never the string "undefined".
-  return labels[reason] || (reason ? String(reason) : 'edit');
+  return labels[reason] || reason || 'edit';
 }
 
 function renderDiffLines(ops) {

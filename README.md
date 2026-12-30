@@ -4,6 +4,15 @@ Minimalist blog-writing app — drafts, an editor, one-click publish. Bun + `bun
 Drafts autosave as you type.
 
 - **Tech stack:** Bun, SQLite (`bun:sqlite`), vanilla JS
+
+## Architecture
+
+- `src/server.ts` is the composition root for HTTP requests and server startup.
+- `src/http/` adapts HTTP to the application; route handlers contain no SQL.
+- `src/posts/` owns post operations, search, scheduling, tags, and revisions.
+- `src/domain/` contains pure post models, text statistics, tag parsing, safe Markdown rendering, and line diffing.
+- `src/database.ts` owns connection lifecycle, versioned migrations, and FTS setup.
+- `src/markdown.ts` is a thin compatibility facade over the domain Markdown and reading-time helpers.
 ```bash
 bun run src/server.ts   # http://localhost:4501 — PORT and INKWELL_DB env overrides
 bun test            # end-to-end API suite against a temp db
